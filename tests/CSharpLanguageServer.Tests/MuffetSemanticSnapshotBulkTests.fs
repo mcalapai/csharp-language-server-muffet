@@ -1,144 +1,192 @@
 module CSharpLanguageServer.Tests.MuffetSemanticSnapshotBulkTests
 
-open System
-open System.IO
-
 open NUnit.Framework
-open Newtonsoft.Json.Linq
 
 open CSharpLanguageServer.Types
 open CSharpLanguageServer.Tests.Tooling
 
+let private mkCallSite line character : MuffetSemanticSnapshotSitePos =
+    { line = uint32 line; character = uint32 character }
+
+let private mkRefSite line character endLine endCharacter : MuffetSemanticSnapshotRefSite =
+    { line = uint32 line
+      character = uint32 character
+      endLine = uint32 endLine
+      endCharacter = uint32 endCharacter }
+
+let private mkLine
+    requestId
+    uri
+    projectRootPath
+    lspVersion
+    contentSource
+    text
+    expectedSha256Hex
+    callSites
+    refSites
+    : MuffetSemanticSnapshotBulkLine =
+    { requestId = requestId
+      uri = uri
+      projectRootPath = projectRootPath
+      lspVersion = lspVersion
+      contentSource = contentSource
+      text = text
+      expectedSha256Hex = expectedSha256Hex
+      callSites = callSites
+      refSites = refSites }
+
 [<Test>]
-let ``muffet/semanticSnapshotBulk writes NDJSON response`` () =
+let ``muffet/semanticSnapshotBulk returns inline responses`` () =
     use client = activateFixture "genericProject"
     use classFile = client.Open "Project/Class.cs"
 
-    let requireProp (name: string) (o: JObject) : JToken =
-        match o.TryGetValue(name) with
-        | true, v ->
-            match Option.ofObj v with
-            | Some v -> v
-            | None -> failwithf "missing JSON field '%s'" name
-        | _ -> failwithf "missing JSON field '%s'" name
-
-    let asJObject (t: JToken) : JObject =
-        match t with
-        | :? JObject as o -> o
-        | _ -> failwithf "expected object JSON token, got %O" t.Type
-
-    let asJArray (t: JToken) : JArray =
-        match t with
-        | :? JArray as a -> a
-        | _ -> failwithf "expected array JSON token, got %O" t.Type
-
-    let asString (t: JToken) : string =
-        match t with
-        | :? JValue as v -> v.Value :?> string
-        | _ -> failwithf "expected string JSON token, got %O" t.Type
-
-    let asInt (t: JToken) : int =
-        match t with
-        | :? JValue as v -> Convert.ToInt32(v.Value)
-        | _ -> failwithf "expected int JSON token, got %O" t.Type
-
-    let asInt64 (t: JToken) : int64 =
-        match t with
-        | :? JValue as v -> Convert.ToInt64(v.Value)
-        | _ -> failwithf "expected int64 JSON token, got %O" t.Type
-
-    let asBool (t: JToken) : bool =
-        match t with
-        | :? JValue as v -> Convert.ToBoolean(v.Value)
-        | _ -> failwithf "expected bool JSON token, got %O" t.Type
-
-    let requestPath = Path.Combine(client.SolutionDir, "muffet_semantic_snapshot_bulk.request.ndjson")
-    let responsePath = Path.Combine(client.SolutionDir, "muffet_semantic_snapshot_bulk.response.ndjson")
-
-    let lineObj =
-        let o = JObject()
-        o["requestId"] <- JValue(1L)
-        o["uri"] <- JValue(classFile.Uri)
-        o["projectRootPath"] <- JValue(client.SolutionDir)
-        o["lspVersion"] <- JValue(1)
-        o["text"] <- JValue(classFile.GetFileContents())
-
-        let callSites = JArray()
-        callSites.Add(JObject([| JProperty("line", JValue(9)); JProperty("character", JValue(8)) |]))
-        o["callSites"] <- callSites
-
-        let refSites = JArray()
-        refSites.Add(
-            JObject(
-                [| JProperty("line", JValue(9))
-                   JProperty("character", JValue(16))
-                   JProperty("endLine", JValue(9))
-                   JProperty("endCharacter", JValue(19)) |]
-            )
-        )
-        o["refSites"] <- refSites
-        o
-
-    File.WriteAllText(requestPath, lineObj.ToString(Newtonsoft.Json.Formatting.None) + "\n")
-
     let bulkParams: MuffetSemanticSnapshotBulkParams =
-        { requestPath = requestPath
-          responsePath = responsePath
+        { lines =
+            [| mkLine
+                   1L
+                   classFile.Uri
+                   client.SolutionDir
+                   1
+                   "text"
+                   (Some(classFile.GetFileContents()))
+                   None
+                   [| mkCallSite 9 8 |]
+                   [| mkRefSite 9 16 9 19 |] |]
           options = Some { maxTargetsPerSite = Some 8; deadlineMs = Some 500 } }
 
     let response: MuffetSemanticSnapshotBulkResponse =
         client.Request("muffet/semanticSnapshotBulk", bulkParams)
 
-    match response.error with
-    | None -> ()
-    | Some e -> Assert.Fail($"bulk response error: {e}")
-    Assert.AreEqual(1, response.files)
-    Assert.AreEqual(0, response.errors)
+    Assert.AreEqual(1, response.responses.Length)
 
-    let lines = File.ReadAllLines(responsePath)
-    Assert.AreEqual(1, lines.Length)
+    let line = response.responses[0]
+    Assert.AreEqual(1L, line.requestId)
+    Assert.AreEqual(classFile.Uri, line.uri)
+    Assert.IsTrue(line.error.IsNone)
 
-    let outLine = JObject.Parse(lines[0])
-    Assert.AreEqual(1L, outLine |> requireProp "requestId" |> asInt64)
-    Assert.AreEqual(classFile.Uri, outLine |> requireProp "uri" |> asString)
+    match line.result with
+    | None -> Assert.Fail("expected result")
+    | Some result ->
+        Assert.IsFalse(result.stale)
+        Assert.AreEqual(1, result.defsByCallSite.Length)
+        Assert.AreEqual(1, result.defsByRefSite.Length)
+        Assert.IsTrue(result.defsByCallSite[0].defs.Length >= 1)
+        Assert.IsTrue(result.defsByRefSite[0].defs.Length >= 1)
 
-    let result = outLine |> requireProp "result" |> asJObject
-    Assert.AreEqual(false, result |> requireProp "stale" |> asBool)
+[<Test>]
+let ``muffet/semanticSnapshotBulk allows second chunk without content when already applied`` () =
+    use client = activateFixture "genericProject"
+    use classFile = client.Open "Project/Class.cs"
 
-    let defsByCallSite = result |> requireProp "defsByCallSite" |> asJArray
-    Assert.AreEqual(1, defsByCallSite.Count)
+    let bulkParams: MuffetSemanticSnapshotBulkParams =
+        { lines =
+            [| mkLine
+                   1L
+                   classFile.Uri
+                   client.SolutionDir
+                   1
+                   "text"
+                   (Some(classFile.GetFileContents()))
+                   None
+                   [||]
+                   [||]
+               mkLine
+                   2L
+                   classFile.Uri
+                   client.SolutionDir
+                   1
+                   "text"
+                   None
+                   None
+                   [| mkCallSite 9 8 |]
+                   [||] |]
+          options = Some { maxTargetsPerSite = Some 8; deadlineMs = Some 500 } }
 
-    let defs0 =
-        defsByCallSite[0] |> asJObject |> requireProp "defs" |> asJArray
-    Assert.IsTrue(defs0.Count >= 1)
+    let response: MuffetSemanticSnapshotBulkResponse =
+        client.Request("muffet/semanticSnapshotBulk", bulkParams)
 
-    let hasMethodADef =
-        defs0
-        |> Seq.cast<JToken>
-        |> Seq.exists (fun t ->
-            let loc = t |> asJObject
-            let range = loc |> requireProp "range" |> asJObject
-            let start = range |> requireProp "start" |> asJObject
-            (loc |> requireProp "uri" |> asString) = classFile.Uri
-            && (start |> requireProp "line" |> asInt) = 2)
+    Assert.AreEqual(2, response.responses.Length)
 
-    Assert.IsTrue(hasMethodADef)
+    let first = response.responses |> Array.find (fun r -> r.requestId = 1L)
+    let second = response.responses |> Array.find (fun r -> r.requestId = 2L)
 
-    let defsByRefSite = result |> requireProp "defsByRefSite" |> asJArray
-    Assert.AreEqual(1, defsByRefSite.Count)
+    Assert.IsTrue(first.error.IsNone)
+    Assert.IsTrue(second.error.IsNone)
 
-    let refDefs0 =
-        defsByRefSite[0] |> asJObject |> requireProp "defs" |> asJArray
-    Assert.IsTrue(refDefs0.Count >= 1)
+    match second.result with
+    | None -> Assert.Fail("expected result on second line")
+    | Some result ->
+        Assert.IsFalse(result.stale)
+        Assert.AreEqual(1, result.defsByCallSite.Length)
 
-    let hasArgParamDef =
-        refDefs0
-        |> Seq.cast<JToken>
-        |> Seq.exists (fun t ->
-            let loc = t |> asJObject
-            let range = loc |> requireProp "range" |> asJObject
-            let start = range |> requireProp "start" |> asJObject
-            (loc |> requireProp "uri" |> asString) = classFile.Uri
-            && (start |> requireProp "line" |> asInt) = 7)
+[<Test>]
+let ``muffet/semanticSnapshotBulk fails closed on disk hash mismatch`` () =
+    use client = activateFixture "genericProject"
+    use classFile = client.Open "Project/Class.cs"
 
-    Assert.IsTrue(hasArgParamDef)
+    let bulkParams: MuffetSemanticSnapshotBulkParams =
+        { lines =
+            [| mkLine
+                   1L
+                   classFile.Uri
+                   client.SolutionDir
+                   2
+                   "disk"
+                   None
+                   (Some "0000000000000000000000000000000000000000000000000000000000000000")
+                   [||]
+                   [||] |]
+          options = Some { maxTargetsPerSite = Some 8; deadlineMs = Some 500 } }
+
+    let response: MuffetSemanticSnapshotBulkResponse =
+        client.Request("muffet/semanticSnapshotBulk", bulkParams)
+
+    Assert.AreEqual(1, response.responses.Length)
+
+    match response.responses[0].error with
+    | None -> Assert.Fail("expected hash mismatch error")
+    | Some err ->
+        StringAssert.Contains("hash mismatch", err)
+
+[<Test>]
+let ``muffet/semanticSnapshotBulk returns stale result for lower lspVersion`` () =
+    use client = activateFixture "genericProject"
+    use classFile = client.Open "Project/Class.cs"
+
+    let bulkParams: MuffetSemanticSnapshotBulkParams =
+        { lines =
+            [| mkLine
+                   1L
+                   classFile.Uri
+                   client.SolutionDir
+                   3
+                   "text"
+                   (Some(classFile.GetFileContents()))
+                   None
+                   [||]
+                   [||]
+               mkLine
+                   2L
+                   classFile.Uri
+                   client.SolutionDir
+                   2
+                   "text"
+                   (Some(classFile.GetFileContents()))
+                   None
+                   [| mkCallSite 9 8 |]
+                   [||] |]
+          options = Some { maxTargetsPerSite = Some 8; deadlineMs = Some 500 } }
+
+    let response: MuffetSemanticSnapshotBulkResponse =
+        client.Request("muffet/semanticSnapshotBulk", bulkParams)
+
+    let staleLine = response.responses |> Array.find (fun r -> r.requestId = 2L)
+
+    Assert.IsTrue(staleLine.error.IsNone)
+
+    match staleLine.result with
+    | None -> Assert.Fail("expected stale result")
+    | Some result ->
+        Assert.IsTrue(result.stale)
+        Assert.AreEqual(1, result.defsByCallSite.Length)
+        Assert.AreEqual(0, result.defsByCallSite[0].defs.Length)

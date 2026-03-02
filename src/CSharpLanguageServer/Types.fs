@@ -55,16 +55,57 @@ type MuffetSemanticSnapshotBulkOptions =
     { maxTargetsPerSite: int option
       deadlineMs: int option }
 
+type MuffetSemanticSnapshotSitePos =
+    { line: uint32
+      character: uint32 }
+
+type MuffetSemanticSnapshotRefSite =
+    { line: uint32
+      character: uint32
+      endLine: uint32
+      endCharacter: uint32 }
+
+type MuffetSemanticSnapshotBulkLine =
+    { requestId: int64
+      uri: string
+      projectRootPath: string
+      lspVersion: int
+      contentSource: string
+      text: string option
+      expectedSha256Hex: string option
+      callSites: MuffetSemanticSnapshotSitePos array
+      refSites: MuffetSemanticSnapshotRefSite array }
+
+type MuffetSemanticSnapshotDefsAtPos =
+    { line: int
+      character: int
+      defs: Location list }
+
+type MuffetSemanticSnapshotStats =
+    { totalMs: int
+      resolveMs: int
+      returnedDefs: int
+      truncated: bool }
+
+type MuffetSemanticSnapshotResult =
+    { stale: bool
+      currentVersion: string
+      defsByCallSite: MuffetSemanticSnapshotDefsAtPos array
+      defsByRefSite: MuffetSemanticSnapshotDefsAtPos array
+      stats: MuffetSemanticSnapshotStats }
+
+type MuffetSemanticSnapshotBulkResponseLine =
+    { requestId: int64
+      uri: string
+      result: MuffetSemanticSnapshotResult option
+      error: string option }
+
 type MuffetSemanticSnapshotBulkParams =
-    { requestPath: string
-      responsePath: string
+    { lines: MuffetSemanticSnapshotBulkLine array
       options: MuffetSemanticSnapshotBulkOptions option }
 
 type MuffetSemanticSnapshotBulkResponse =
-    { files: int
-      errors: int
-      wallMs: int
-      error: string option }
+    { responses: MuffetSemanticSnapshotBulkResponseLine array }
 
 [<Interface>]
 type ICSharpLspServer =
