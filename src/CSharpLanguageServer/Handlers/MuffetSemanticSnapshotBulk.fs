@@ -48,6 +48,47 @@ module MuffetSemanticSnapshotBulk =
             else
                 xs
 
+    let private defIdentitySortKey (i: MuffetSemanticSnapshotDefIdentity) =
+        (i.fqn, i.packageName, i.moniker)
+
+    let private normalizeDefIdentities
+        (maxTargetsPerSite: int)
+        (ids: MuffetSemanticSnapshotDefIdentity list)
+        : MuffetSemanticSnapshotDefIdentity list =
+        ids
+        |> List.sortBy defIdentitySortKey
+        |> List.distinctBy defIdentitySortKey
+        |> fun xs ->
+            if xs.Length > maxTargetsPerSite then
+                xs |> List.take maxTargetsPerSite
+            else
+                xs
+
+    let private symbolToDefIdentity (requestCt: System.Threading.CancellationToken) (symbol: ISymbol) : MuffetSemanticSnapshotDefIdentity option =
+        let asmName =
+            match symbol.ContainingAssembly |> Option.ofObj with
+            | None -> None
+            | Some asm ->
+                let n = asm.Identity.Name
+                if String.IsNullOrWhiteSpace(n) then None else Some n
+
+        let symbolId =
+            let docId = DocumentationCommentId.CreateDeclarationId(symbol)
+            if String.IsNullOrWhiteSpace(docId) then
+                let display = symbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)
+                $"{symbol.Kind}:{display}"
+            else
+                docId
+
+        match asmName with
+        | None -> None
+        | Some asm when String.IsNullOrWhiteSpace(symbolId) -> None
+        | Some asm ->
+            Some
+                { fqn = $"cs:///assembly/{asm}:{symbolId}"
+                  moniker = None
+                  packageName = None }
+
     let private tryUriToFilePath (uri: string) : Result<string, string> =
         try
             let u = Uri(uri)
@@ -207,13 +248,15 @@ module MuffetSemanticSnapshotBulk =
             |> Array.map (fun s ->
                 { line = int s.line
                   character = int s.character
-                  defs = [] })
+                  defs = []
+                  defIdentities = [] })
           defsByRefSite =
             refSites
             |> Array.map (fun s ->
                 { line = int s.line
                   character = int s.character
-                  defs = [] })
+                  defs = []
+                  defIdentities = [] })
           stats =
             { totalMs = 0
               resolveMs = 0
@@ -428,16 +471,19 @@ module MuffetSemanticSnapshotBulk =
                                                                     return symbol |> Option.ofObj
                                                             }
 
-                                                        let resolveDefsAtPos (pos: Position) : Async<Result<Location list, string>> =
+                                                        let resolveDefsAtPos
+                                                            (pos: Position)
+                                                            : Async<Result<Location list * MuffetSemanticSnapshotDefIdentity list, string>> =
                                                             async {
                                                                 match! tryResolveSymbolAt pos with
-                                                                | None -> return Ok []
+                                                                | None -> return Ok([], [])
                                                                 | Some symbol ->
+                                                                    let identities = symbolToDefIdentity requestCt symbol |> Option.toList
                                                                     let! locations, updatedWf =
                                                                         workspaceFolderSymbolLocations wf effectiveSettings symbol doc.Project
 
                                                                     localWorkspace <- updatedWf |> workspaceWithFolder localWorkspace
-                                                                    return Ok locations
+                                                                    return Ok(locations, identities)
                                                             }
 
                                                         let defsByCallSite =
@@ -445,14 +491,16 @@ module MuffetSemanticSnapshotBulk =
                                                             |> Array.map (fun s ->
                                                                 { line = int s.line
                                                                   character = int s.character
-                                                                  defs = [] })
+                                                                  defs = []
+                                                                  defIdentities = [] })
 
                                                         let defsByRefSite =
                                                             line.refSites
                                                             |> Array.map (fun s ->
                                                                 { line = int s.line
                                                                   character = int s.character
-                                                                  defs = [] })
+                                                                  defs = []
+                                                                  defIdentities = [] })
 
                                                         let inline deadlineExceeded () =
                                                             resolveStarted.ElapsedMilliseconds >= int64 deadlineMs
@@ -460,7 +508,7 @@ module MuffetSemanticSnapshotBulk =
                                                         let resolveSites
                                                             (sites: 'a array)
                                                             (mkPos: 'a -> Position)
-                                                            (setDefs: int -> Location list -> unit)
+                                                            (setResolved: int -> Location list -> MuffetSemanticSnapshotDefIdentity list -> unit)
                                                             =
                                                             let rec go idx =
                                                                 async {
@@ -471,13 +519,14 @@ module MuffetSemanticSnapshotBulk =
                                                                         return Ok()
                                                                     else
                                                                         let pos = mkPos sites[idx]
-
                                                                         match! resolveDefsAtPos pos with
                                                                         | Error err -> return Error err
-                                                                        | Ok locations ->
+                                                                        | Ok(locations, identities) ->
                                                                             let normalized = normalizeLocations maxTargetsPerSite locations
+                                                                            let normalizedIdentities =
+                                                                                normalizeDefIdentities maxTargetsPerSite identities
                                                                             returnedDefs <- returnedDefs + normalized.Length
-                                                                            setDefs idx normalized
+                                                                            setResolved idx normalized normalizedIdentities
 
                                                                             if deadlineExceeded () then
                                                                                 truncated <- true
@@ -487,11 +536,17 @@ module MuffetSemanticSnapshotBulk =
 
                                                             go 0
 
-                                                        let setCallDefs idx defs =
-                                                            defsByCallSite[idx] <- { defsByCallSite[idx] with defs = defs }
+                                                        let setCallDefs idx defs identities =
+                                                            defsByCallSite[idx] <-
+                                                                { defsByCallSite[idx] with
+                                                                    defs = defs
+                                                                    defIdentities = identities }
 
-                                                        let setRefDefs idx defs =
-                                                            defsByRefSite[idx] <- { defsByRefSite[idx] with defs = defs }
+                                                        let setRefDefs idx defs identities =
+                                                            defsByRefSite[idx] <-
+                                                                { defsByRefSite[idx] with
+                                                                    defs = defs
+                                                                    defIdentities = identities }
 
                                                         let mkCallPos (s: MuffetSemanticSnapshotSitePos) =
                                                             { Line = s.line
@@ -590,16 +645,19 @@ module MuffetSemanticSnapshotBulk =
                                                             return symbol |> Option.ofObj
                                                     }
 
-                                                let resolveDefsAtPos (pos: Position) : Async<Result<Location list, string>> =
+                                                let resolveDefsAtPos
+                                                    (pos: Position)
+                                                    : Async<Result<Location list * MuffetSemanticSnapshotDefIdentity list, string>> =
                                                     async {
                                                         match! tryResolveSymbolAt pos with
-                                                        | None -> return Ok []
+                                                        | None -> return Ok([], [])
                                                         | Some symbol ->
+                                                            let identities = symbolToDefIdentity requestCt symbol |> Option.toList
                                                             let! locations, updatedWf =
                                                                 workspaceFolderSymbolLocations wf effectiveSettings symbol doc.Project
 
                                                             localWorkspace <- updatedWf |> workspaceWithFolder localWorkspace
-                                                            return Ok locations
+                                                            return Ok(locations, identities)
                                                     }
 
                                                 let defsByCallSite =
@@ -607,14 +665,16 @@ module MuffetSemanticSnapshotBulk =
                                                     |> Array.map (fun s ->
                                                         { line = int s.line
                                                           character = int s.character
-                                                          defs = [] })
+                                                          defs = []
+                                                          defIdentities = [] })
 
                                                 let defsByRefSite =
                                                     line.refSites
                                                     |> Array.map (fun s ->
                                                         { line = int s.line
                                                           character = int s.character
-                                                          defs = [] })
+                                                          defs = []
+                                                          defIdentities = [] })
 
                                                 let inline deadlineExceeded () =
                                                     resolveStarted.ElapsedMilliseconds >= int64 deadlineMs
@@ -622,7 +682,7 @@ module MuffetSemanticSnapshotBulk =
                                                 let resolveSites
                                                     (sites: 'a array)
                                                     (mkPos: 'a -> Position)
-                                                    (setDefs: int -> Location list -> unit)
+                                                    (setResolved: int -> Location list -> MuffetSemanticSnapshotDefIdentity list -> unit)
                                                     =
                                                     let rec go idx =
                                                         async {
@@ -633,13 +693,14 @@ module MuffetSemanticSnapshotBulk =
                                                                 return Ok()
                                                             else
                                                                 let pos = mkPos sites[idx]
-
                                                                 match! resolveDefsAtPos pos with
                                                                 | Error err -> return Error err
-                                                                | Ok locations ->
+                                                                | Ok(locations, identities) ->
                                                                     let normalized = normalizeLocations maxTargetsPerSite locations
+                                                                    let normalizedIdentities =
+                                                                        normalizeDefIdentities maxTargetsPerSite identities
                                                                     returnedDefs <- returnedDefs + normalized.Length
-                                                                    setDefs idx normalized
+                                                                    setResolved idx normalized normalizedIdentities
 
                                                                     if deadlineExceeded () then
                                                                         truncated <- true
@@ -649,11 +710,17 @@ module MuffetSemanticSnapshotBulk =
 
                                                     go 0
 
-                                                let setCallDefs idx defs =
-                                                    defsByCallSite[idx] <- { defsByCallSite[idx] with defs = defs }
+                                                let setCallDefs idx defs identities =
+                                                    defsByCallSite[idx] <-
+                                                        { defsByCallSite[idx] with
+                                                            defs = defs
+                                                            defIdentities = identities }
 
-                                                let setRefDefs idx defs =
-                                                    defsByRefSite[idx] <- { defsByRefSite[idx] with defs = defs }
+                                                let setRefDefs idx defs identities =
+                                                    defsByRefSite[idx] <-
+                                                        { defsByRefSite[idx] with
+                                                            defs = defs
+                                                            defIdentities = identities }
 
                                                 let mkCallPos (s: MuffetSemanticSnapshotSitePos) =
                                                     { Line = s.line

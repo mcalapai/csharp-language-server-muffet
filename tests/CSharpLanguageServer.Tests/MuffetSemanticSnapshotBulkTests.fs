@@ -190,3 +190,34 @@ let ``muffet/semanticSnapshotBulk returns stale result for lower lspVersion`` ()
         Assert.IsTrue(result.stale)
         Assert.AreEqual(1, result.defsByCallSite.Length)
         Assert.AreEqual(0, result.defsByCallSite[0].defs.Length)
+
+[<Test>]
+let ``muffet/semanticSnapshotBulk emits defIdentities for metadata symbols`` () =
+    use client = activateFixture "genericProject"
+    use file = client.Open "Project/SemanticTokenTest.cs"
+
+    let bulkParams: MuffetSemanticSnapshotBulkParams =
+        { lines =
+            [| mkLine
+                   1L
+                   file.Uri
+                   client.SolutionDir
+                   1
+                   "text"
+                   (Some(file.GetFileContents()))
+                   None
+                   [| mkCallSite 47 12 |]
+                   [||] |]
+          options = Some { maxTargetsPerSite = Some 8; deadlineMs = Some 500 } }
+
+    let response: MuffetSemanticSnapshotBulkResponse =
+        client.Request("muffet/semanticSnapshotBulk", bulkParams)
+
+    Assert.AreEqual(1, response.responses.Length)
+
+    match response.responses[0].result with
+    | None -> Assert.Fail("expected result")
+    | Some result ->
+        let ids = result.defsByCallSite[0].defIdentities
+        Assert.IsTrue(ids.Length >= 1)
+        StringAssert.StartsWith("cs:///assembly/", ids[0].fqn)

@@ -79,7 +79,13 @@ type MuffetSemanticSnapshotBulkLine =
 type MuffetSemanticSnapshotDefsAtPos =
     { line: int
       character: int
-      defs: Location list }
+      defs: Location list
+      defIdentities: MuffetSemanticSnapshotDefIdentity list }
+
+and MuffetSemanticSnapshotDefIdentity =
+    { fqn: string
+      moniker: string option
+      packageName: string option }
 
 type MuffetSemanticSnapshotStats =
     { totalMs: int
