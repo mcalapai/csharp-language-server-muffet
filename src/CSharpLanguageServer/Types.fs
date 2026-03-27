@@ -85,7 +85,8 @@ type MuffetSemanticSnapshotDefsAtPos =
 and MuffetSemanticSnapshotDefIdentity =
     { fqn: string
       moniker: string option
-      packageName: string option }
+      packageName: string option
+      sourcePath: string option }
 
 type MuffetSemanticSnapshotStats =
     { totalMs: int

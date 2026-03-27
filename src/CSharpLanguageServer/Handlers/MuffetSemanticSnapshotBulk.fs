@@ -49,7 +49,7 @@ module MuffetSemanticSnapshotBulk =
                 xs
 
     let private defIdentitySortKey (i: MuffetSemanticSnapshotDefIdentity) =
-        (i.fqn, i.packageName, i.moniker)
+        (i.fqn, i.packageName, i.moniker, i.sourcePath)
 
     let private normalizeDefIdentities
         (maxTargetsPerSite: int)
@@ -84,10 +84,25 @@ module MuffetSemanticSnapshotBulk =
         | None -> None
         | Some asm when String.IsNullOrWhiteSpace(symbolId) -> None
         | Some asm ->
+            let sourcePath =
+                symbol.Locations
+                |> Seq.choose (fun location ->
+                    if location.IsInSource then
+                        match location.SourceTree |> Option.ofObj with
+                        | None -> None
+                        | Some sourceTree ->
+                            let filePath = sourceTree.FilePath
+                            if String.IsNullOrWhiteSpace(filePath) then None else Some(Path.GetFullPath(filePath))
+                    else
+                        None)
+                |> Seq.sort
+                |> Seq.tryHead
+
             Some
                 { fqn = $"cs:///assembly/{asm}:{symbolId}"
                   moniker = None
-                  packageName = None }
+                  packageName = None
+                  sourcePath = sourcePath }
 
     let private tryUriToFilePath (uri: string) : Result<string, string> =
         try
@@ -114,6 +129,35 @@ module MuffetSemanticSnapshotBulk =
                 Error $"uri path is not under projectRootPath (projectRootPath='{root}', uriPath='{file}')"
         with ex ->
             Error $"failed to validate projectRootPath: {ex.Message}"
+
+    let private isUnderProjectRoot (projectRootPath: string) (filePath: string) : bool =
+        match ensureUnderProjectRoot projectRootPath filePath with
+        | Ok () -> true
+        | Error _ -> false
+
+    let private tryWorkspaceLocation (projectRootPath: string) (location: Location) : Location option =
+        match tryUriToFilePath location.Uri with
+        | Error _ -> None
+        | Ok filePath ->
+            if isUnderProjectRoot projectRootPath filePath then
+                Some location
+            else
+                None
+
+    let private externalizeIdentitySourcePath
+        (projectRootPath: string)
+        (identityOpt: MuffetSemanticSnapshotDefIdentity option)
+        : MuffetSemanticSnapshotDefIdentity option =
+        identityOpt
+        |> Option.bind (fun identity ->
+            match identity.sourcePath with
+            | Some filePath ->
+                let fullPath = Path.GetFullPath(filePath)
+                if isUnderProjectRoot projectRootPath fullPath then
+                    None
+                else
+                    Some { identity with sourcePath = Some fullPath }
+            | None -> Some identity)
 
     let private parseContentSource (value: string) : Result<BulkContentSource, string> =
         if String.IsNullOrWhiteSpace(value) then
@@ -478,12 +522,18 @@ module MuffetSemanticSnapshotBulk =
                                                                 match! tryResolveSymbolAt pos with
                                                                 | None -> return Ok([], [])
                                                                 | Some symbol ->
-                                                                    let identities = symbolToDefIdentity requestCt symbol |> Option.toList
+                                                                    let identities =
+                                                                        symbolToDefIdentity requestCt symbol
+                                                                        |> externalizeIdentitySourcePath line.projectRootPath
+                                                                        |> Option.toList
                                                                     let! locations, updatedWf =
                                                                         workspaceFolderSymbolLocations wf effectiveSettings symbol doc.Project
 
                                                                     localWorkspace <- updatedWf |> workspaceWithFolder localWorkspace
-                                                                    return Ok(locations, identities)
+                                                                    let workspaceLocations =
+                                                                        locations
+                                                                        |> List.choose (tryWorkspaceLocation line.projectRootPath)
+                                                                    return Ok(workspaceLocations, identities)
                                                             }
 
                                                         let defsByCallSite =
@@ -652,12 +702,18 @@ module MuffetSemanticSnapshotBulk =
                                                         match! tryResolveSymbolAt pos with
                                                         | None -> return Ok([], [])
                                                         | Some symbol ->
-                                                            let identities = symbolToDefIdentity requestCt symbol |> Option.toList
+                                                            let identities =
+                                                                symbolToDefIdentity requestCt symbol
+                                                                |> externalizeIdentitySourcePath line.projectRootPath
+                                                                |> Option.toList
                                                             let! locations, updatedWf =
                                                                 workspaceFolderSymbolLocations wf effectiveSettings symbol doc.Project
 
                                                             localWorkspace <- updatedWf |> workspaceWithFolder localWorkspace
-                                                            return Ok(locations, identities)
+                                                            let workspaceLocations =
+                                                                locations
+                                                                |> List.choose (tryWorkspaceLocation line.projectRootPath)
+                                                            return Ok(workspaceLocations, identities)
                                                     }
 
                                                 let defsByCallSite =

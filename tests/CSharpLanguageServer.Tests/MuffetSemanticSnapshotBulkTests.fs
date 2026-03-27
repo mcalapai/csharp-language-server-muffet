@@ -221,3 +221,4 @@ let ``muffet/semanticSnapshotBulk emits defIdentities for metadata symbols`` () 
         let ids = result.defsByCallSite[0].defIdentities
         Assert.IsTrue(ids.Length >= 1)
         StringAssert.StartsWith("cs:///assembly/", ids[0].fqn)
+        Assert.IsTrue(ids[0].sourcePath.IsNone)
